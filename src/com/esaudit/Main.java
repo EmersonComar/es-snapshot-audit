@@ -8,10 +8,10 @@ import com.esaudit.util.EsAuditException;
 
 import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
-import java.util.Arrays;
-import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
@@ -24,6 +24,12 @@ import java.util.Set;
  */
 public class Main {
 
+    /** Options that take no value. */
+    private static final Set<String> FLAG_OPTIONS = Set.of("full", "quiet");
+
+    /** Options that require a value. */
+    private static final Set<String> VALUE_OPTIONS = Set.of("repo-path", "state", "output-file", "threads", "index");
+
     public static void main(String[] args) {
         try {
             if (args.length == 0) {
@@ -31,11 +37,9 @@ public class Main {
                 System.exit(1);
             }
             String subcommand = args[0];
-            Map<String, String> options = parseOptions(args, 1);
-
             switch (subcommand) {
                 case "scan":
-                    System.exit(runScan(options));
+                    System.exit(runScan(parseOptions(args, 1)));
                     break;
                 case "help":
                 case "--help":
@@ -59,18 +63,18 @@ public class Main {
 
     private static int runScan(Map<String, String> options) throws Exception {
         ScanOptions scanOptions = new ScanOptions();
-        scanOptions.repoPath = Path.of(require(options, "repo-path"));
-        scanOptions.statePath = Path.of(require(options, "state"));
+        scanOptions.repoPath = toPath("repo-path", require(options, "repo-path"));
+        scanOptions.statePath = toPath("state", require(options, "state"));
         if (options.containsKey("output-file")) {
-            scanOptions.outputFilePath = Path.of(options.get("output-file"));
+            scanOptions.outputFilePath = toPath("output-file", options.get("output-file"));
         }
-        scanOptions.full = "true".equals(options.get("full"));
-        scanOptions.quiet = "true".equals(options.get("quiet"));
+        scanOptions.full = options.containsKey("full");
+        scanOptions.quiet = options.containsKey("quiet");
         if (options.containsKey("threads")) {
-            scanOptions.threads = Integer.parseInt(options.get("threads"));
+            scanOptions.threads = parseThreads(options.get("threads"));
         }
         if (options.containsKey("index")) {
-            scanOptions.indexFilter = new LinkedHashSet<>(Arrays.asList(options.get("index").split(",")));
+            scanOptions.indexFilter = parseIndexFilter(options.get("index"));
         }
 
         ScanSummary summary = new ScanOrchestrator().run(scanOptions);
@@ -91,6 +95,40 @@ public class Main {
             throw new EsAuditException("Missing required option: --" + key);
         }
         return value;
+    }
+
+    private static Path toPath(String key, String value) throws EsAuditException {
+        try {
+            return Path.of(value);
+        } catch (InvalidPathException e) {
+            throw new EsAuditException("--" + key + " is not a valid path: " + e.getMessage());
+        }
+    }
+
+    private static int parseThreads(String value) throws EsAuditException {
+        int threads;
+        try {
+            threads = Integer.parseInt(value.trim());
+        } catch (NumberFormatException e) {
+            throw new EsAuditException("--threads must be an integer greater than or equal to 1, not '" + value + "'");
+        }
+        if (threads < 1) {
+            throw new EsAuditException("--threads must be greater than or equal to 1, not " + threads);
+        }
+        return threads;
+    }
+
+    private static Set<String> parseIndexFilter(String value) throws EsAuditException {
+        Set<String> names = new LinkedHashSet<>();
+        for (String name : value.split(",", -1)) {
+            String trimmed = name.trim();
+            if (trimmed.isEmpty()) {
+                throw new EsAuditException("--index must be a comma-separated list of index names without empty "
+                        + "entries, not '" + value + "'");
+            }
+            names.add(trimmed);
+        }
+        return names;
     }
 
     private static void writeOutputAtomically(Path outputFilePath, String output) throws IOException {
@@ -119,15 +157,48 @@ public class Main {
         }
     }
 
-    /** Parses {@code --flag value} arguments; a flag without a value is set to {@code true}. */
-    private static Map<String, String> parseOptions(String[] args, int from) {
-        Map<String, String> options = new HashMap<>();
+    /**
+     * Parses {@code --option value} and {@code --option=value} arguments. Unknown options, repeated
+     * options, flags given a value, and value options without a value are rejected, so a typo cannot
+     * silently change what the scan does or where it writes.
+     */
+    private static Map<String, String> parseOptions(String[] args, int from) throws EsAuditException {
+        Map<String, String> options = new LinkedHashMap<>();
         for (int i = from; i < args.length; i++) {
             String argument = args[i];
-            if (argument.startsWith("--")) {
-                String key = argument.substring(2);
-                String value = i + 1 < args.length && !args[i + 1].startsWith("--") ? args[++i] : "true";
-                options.put(key, value);
+            if (!argument.startsWith("--") || argument.length() == 2) {
+                throw new EsAuditException("Unexpected argument '" + argument + "'. Options start with --; "
+                        + "run 'help' for usage.");
+            }
+            String key = argument.substring(2);
+            String value = null;
+            int separator = key.indexOf('=');
+            if (separator >= 0) {
+                value = key.substring(separator + 1);
+                key = key.substring(0, separator);
+            }
+
+            if (FLAG_OPTIONS.contains(key)) {
+                if (value != null) {
+                    throw new EsAuditException("--" + key + " does not take a value");
+                }
+                value = "true";
+            } else if (VALUE_OPTIONS.contains(key)) {
+                if (value == null) {
+                    if (i + 1 >= args.length || args[i + 1].startsWith("--")) {
+                        throw new EsAuditException("--" + key + " requires a value");
+                    }
+                    value = args[++i];
+                }
+                if (value.isEmpty()) {
+                    throw new EsAuditException("--" + key + " requires a non-empty value");
+                }
+            } else {
+                throw new EsAuditException("Unknown option: --" + key);
+            }
+
+            if (options.put(key, value) != null) {
+                throw new EsAuditException("--" + key + " was specified more than once");
             }
         }
         return options;
@@ -139,6 +210,8 @@ public class Main {
         System.err.println("  scan --repo-path <path> --state <path> [--output-file <path>]");
         System.err.println("       [--full] [--threads 4] [--index name1,name2] [--quiet]");
         System.err.println();
+        System.err.println("Options may also be written as --option=value. Unknown options are rejected.");
+        System.err.println("Every name given to --index must exist in the repository.");
         System.err.println("The repository is read-only. State and output files must be outside it.");
         System.err.println("The tool does not modify repository data or call the Elasticsearch REST API.");
         System.err.println();

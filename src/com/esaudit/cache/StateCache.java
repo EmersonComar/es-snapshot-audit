@@ -25,8 +25,9 @@ import java.util.Map;
  * entries are always verified again, even without {@code --full}. This ensures that a previous
  * result does not hide a change to the repository.
  *
- * <p>Writes are atomic: a temporary file is created in the destination directory and moved into
- * place with {@code ATOMIC_MOVE} and {@code REPLACE_EXISTING}.
+ * <p>Writes are atomic: a random, owner-only temporary file is created in the destination directory
+ * and moved into place with {@code ATOMIC_MOVE} and {@code REPLACE_EXISTING}. The state file is
+ * therefore created with owner-only permissions.
  *
  * <p>This class is not thread-safe. {@code recordOk} is called sequentially by the
  * {@code ScanOrchestrator} thread.
@@ -138,35 +139,40 @@ public final class StateCache {
         okEntries.put(entry.key(), entry);
     }
 
-    public int size() {
-        return okEntries.size();
-    }
-
     public void save(Path stateFile, Path repoPath) throws IOException {
         Path absStateFile = stateFile.toAbsolutePath();
         Path parent = absStateFile.getParent();
-        if (parent != null) {
-            Files.createDirectories(parent);
+        if (parent == null) {
+            throw new IOException("Unable to determine the state directory: " + stateFile);
         }
+        Files.createDirectories(parent);
 
-        Path tmp = (parent != null ? parent : Paths.get("."))
-                .resolve(absStateFile.getFileName() + ".tmp-" + ProcessHandle.current().pid());
-
-        try (BufferedWriter writer = Files.newBufferedWriter(tmp, StandardCharsets.UTF_8,
-                StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE)) {
-            writer.write(HEADER_LINE);
-            writer.newLine();
-            writer.write(REPO_PATH_PREFIX + repoPath.toAbsolutePath().normalize());
-            writer.newLine();
-            writer.write("# generated-at=" + ISO.format(Instant.now()));
-            writer.newLine();
-            for (Entry e : okEntries.values()) {
-                writer.write(e.indexId + "\t" + e.shard + "\t" + e.blobName + "\tOK\t" + e.length + "\t"
-                        + e.metadataChecksum + "\t" + ISO.format(e.verifiedAt));
+        // A random, owner-only temporary file avoids a predictable name that another local user could
+        // pre-create or point at a symbolic link; the rename then replaces the state file atomically.
+        Path tmp = Files.createTempFile(parent, "." + absStateFile.getFileName() + ".", ".tmp");
+        try {
+            try (BufferedWriter writer = Files.newBufferedWriter(tmp, StandardCharsets.UTF_8,
+                    StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
+                writer.write(HEADER_LINE);
                 writer.newLine();
+                writer.write(REPO_PATH_PREFIX + repoPath.toAbsolutePath().normalize());
+                writer.newLine();
+                writer.write("# generated-at=" + ISO.format(Instant.now()));
+                writer.newLine();
+                for (Entry e : okEntries.values()) {
+                    writer.write(e.indexId + "\t" + e.shard + "\t" + e.blobName + "\tOK\t" + e.length + "\t"
+                            + e.metadataChecksum + "\t" + ISO.format(e.verifiedAt));
+                    writer.newLine();
+                }
             }
+            Files.move(tmp, absStateFile, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } catch (IOException e) {
+            try {
+                Files.deleteIfExists(tmp);
+            } catch (IOException cleanupError) {
+                e.addSuppressed(cleanupError);
+            }
+            throw e;
         }
-
-        Files.move(tmp, stateFile, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
     }
 }

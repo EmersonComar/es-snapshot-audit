@@ -4,6 +4,7 @@ import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.index.snapshots.blobstore.BlobStoreIndexShardSnapshot;
 import org.elasticsearch.repositories.RepositoryData;
+import org.elasticsearch.snapshots.SnapshotInfo;
 
 import java.io.Closeable;
 import java.io.FileInputStream;
@@ -18,9 +19,20 @@ import java.lang.reflect.Proxy;
 import java.nio.file.Files;
 import java.nio.file.Path;
 
+/**
+ * Reflection bridge to the Elasticsearch metadata parsers, which changed packages and signatures
+ * between 7.0 and 7.17. Shard manifests ({@code indices/<id>/<shard>/snap-<uuid>.dat}) and root
+ * snapshot metadata ({@code snap-<uuid>.dat}) share the same {@code ChecksumBlobStoreFormat}
+ * codec, so both are read through {@link #readChecksumFormat}.
+ */
 final class ElasticsearchXContent {
 
     private ElasticsearchXContent() {
+    }
+
+    /** Parses a value from the deserialized XContent parser of the legacy format constructor. */
+    private interface ParserReader {
+        Object read(Object parser) throws IOException;
     }
 
     static Closeable parser(BytesArray bytes) throws IOException {
@@ -62,7 +74,24 @@ final class ElasticsearchXContent {
         throw new IOException("No compatible RepositoryData.snapshotsFromXContent API was found.");
     }
 
+    /** Reads a shard manifest ({@code indices/<id>/<shard>/snap-<uuid>.dat}). */
     static BlobStoreIndexShardSnapshot shardSnapshot(Path file) throws IOException {
+        return (BlobStoreIndexShardSnapshot) readChecksumFormat(file, "INDEX_SHARD_SNAPSHOT_FORMAT",
+                BlobStoreIndexShardSnapshot.class, "fromXContent");
+    }
+
+    /** Reads root snapshot metadata ({@code snap-<uuid>.dat}), including per-shard failures. */
+    static SnapshotInfo snapshotInfo(Path file) throws IOException {
+        return (SnapshotInfo) readChecksumFormat(file, "SNAPSHOT_FORMAT", SnapshotInfo.class, "fromXContentInternal");
+    }
+
+    /**
+     * Reads a {@code ChecksumBlobStoreFormat} blob. Elasticsearch 7.6+ exposes the formats as public
+     * static fields of {@code BlobStoreRepository} with a stateless {@code deserialize} method; older
+     * versions require constructing the format with a reader function and a {@code BlobContainer}.
+     */
+    private static Object readChecksumFormat(Path file, String formatFieldName, Class<?> resultClass,
+                                             String parserMethodName) throws IOException {
         Object registry = staticField(namedXContentRegistryClass(), "EMPTY");
         Class<?> formatClass;
         Object format;
@@ -70,42 +99,42 @@ final class ElasticsearchXContent {
             formatClass = Class.forName("org.elasticsearch.repositories.blobstore.ChecksumBlobStoreFormat");
             try {
                 Field field = Class.forName("org.elasticsearch.repositories.blobstore.BlobStoreRepository")
-                        .getField("INDEX_SHARD_SNAPSHOT_FORMAT");
+                        .getField(formatFieldName);
                 format = field.get(null);
             } catch (NoSuchFieldException e) {
                 format = null;
             }
         } catch (ReflectiveOperationException e) {
-            throw new IOException("Elasticsearch shard metadata format was not found.", e);
+            throw new IOException("Elasticsearch snapshot metadata format was not found.", e);
         }
 
-        if (format != null) {
-            for (Method method : formatClass.getMethods()) {
-                Class<?>[] parameters = method.getParameterTypes();
-                if (method.getName().equals("deserialize")
-                        && parameters.length == 3
-                        && parameters[0] == String.class
-                        && parameters[1].isInstance(registry)) {
-                    if (InputStream.class.isAssignableFrom(parameters[2])) {
-                        try (InputStream input = Files.newInputStream(file)) {
-                            return (BlobStoreIndexShardSnapshot) invoke(method, format, "snap", registry, input);
-                        }
-                    }
-                    BytesArray bytes = new BytesArray(Files.readAllBytes(file));
-                    if (parameters[2].isInstance(bytes)) {
-                        return (BlobStoreIndexShardSnapshot) invoke(method, format, "snap", registry, bytes);
+        if (format == null) {
+            return readWithLegacyFormat(formatClass, registry, file,
+                    parser -> parseWithStaticMethod(resultClass, parserMethodName, parser));
+        }
+
+        for (Method method : formatClass.getMethods()) {
+            Class<?>[] parameters = method.getParameterTypes();
+            if (method.getName().equals("deserialize")
+                    && parameters.length == 3
+                    && parameters[0] == String.class
+                    && parameters[1].isInstance(registry)) {
+                if (InputStream.class.isAssignableFrom(parameters[2])) {
+                    try (InputStream input = Files.newInputStream(file)) {
+                        return invoke(method, format, "snap", registry, input);
                     }
                 }
+                BytesArray bytes = new BytesArray(Files.readAllBytes(file));
+                if (parameters[2].isInstance(bytes)) {
+                    return invoke(method, format, "snap", registry, bytes);
+                }
             }
-        } else {
-            return readWithLegacyFormat(formatClass, registry, file);
         }
-
-        throw new IOException("No compatible API was found to read the shard metadata format.");
+        throw new IOException("No compatible API was found to read the snapshot metadata format.");
     }
 
-    private static BlobStoreIndexShardSnapshot readWithLegacyFormat(
-            Class<?> formatClass, Object registry, Path file) throws IOException {
+    private static Object readWithLegacyFormat(Class<?> formatClass, Object registry, Path file,
+                                               ParserReader reader) throws IOException {
         Class<?> blobContainerClass;
         try {
             blobContainerClass = Class.forName("org.elasticsearch.common.blobstore.BlobContainer");
@@ -113,7 +142,7 @@ final class ElasticsearchXContent {
             throw new IOException("Elasticsearch BlobContainer was not found.", e);
         }
 
-        Object format = createShardSnapshotFormat(formatClass, registry);
+        Object format = createLegacyFormat(formatClass, registry, reader);
         Object blobContainer = Proxy.newProxyInstance(
                 blobContainerClass.getClassLoader(),
                 new Class<?>[]{blobContainerClass},
@@ -141,13 +170,14 @@ final class ElasticsearchXContent {
                     && parameters.length == 2
                     && parameters[0].isInstance(blobContainer)
                     && parameters[1] == String.class) {
-                return (BlobStoreIndexShardSnapshot) invoke(method, format, blobContainer, file.getFileName().toString());
+                return invoke(method, format, blobContainer, file.getFileName().toString());
             }
         }
-        throw new IOException("No compatible API was found to read the shard metadata format.");
+        throw new IOException("No compatible API was found to read the snapshot metadata format.");
     }
 
-    private static Object createShardSnapshotFormat(Class<?> formatClass, Object registry) throws IOException {
+    private static Object createLegacyFormat(Class<?> formatClass, Object registry, ParserReader reader)
+            throws IOException {
         for (Constructor<?> constructor : formatClass.getConstructors()) {
             Class<?>[] parameters = constructor.getParameterTypes();
             if ((parameters.length != 5 && parameters.length != 6)
@@ -159,12 +189,12 @@ final class ElasticsearchXContent {
                 continue;
             }
 
-            Object reader = Proxy.newProxyInstance(
+            Object readerProxy = Proxy.newProxyInstance(
                     parameters[2].getClassLoader(),
                     new Class<?>[]{parameters[2]},
                     (proxy, method, args) -> {
                         if (method.getName().equals("apply") && args.length == 1) {
-                            return parseShardSnapshot(args[0]);
+                            return reader.read(args[0]);
                         }
                         if (method.getDeclaringClass() == Object.class) {
                             if (method.getName().equals("toString")) {
@@ -182,12 +212,12 @@ final class ElasticsearchXContent {
 
             Object[] args;
             if (parameters.length == 5) {
-                args = new Object[]{"snapshot", "snap-%s.dat", reader, registry, false};
+                args = new Object[]{"snapshot", "snap-%s.dat", readerProxy, registry, false};
             } else {
                 args = new Object[]{
                         "snapshot",
                         "snap-%s.dat",
-                        reader,
+                        readerProxy,
                         registry,
                         false,
                         staticField(parameters[5], "SMILE")
@@ -196,23 +226,28 @@ final class ElasticsearchXContent {
             try {
                 return constructor.newInstance(args);
             } catch (ReflectiveOperationException e) {
-                throw new IOException("Unable to initialize the shard metadata reader.", e);
+                throw new IOException("Unable to initialize the snapshot metadata reader.", e);
             }
         }
-        throw new IOException("No compatible constructor was found for the shard metadata format.");
+        throw new IOException("No compatible constructor was found for the snapshot metadata format.");
     }
 
-    private static Object parseShardSnapshot(Object parser) throws IOException {
-        for (Method method : BlobStoreIndexShardSnapshot.class.getMethods()) {
+    /** Invokes {@code resultClass.methodName(parser)} or {@code resultClass.methodName(String, parser)}. */
+    private static Object parseWithStaticMethod(Class<?> resultClass, String methodName, Object parser)
+            throws IOException {
+        for (Method method : resultClass.getMethods()) {
             Class<?>[] parameters = method.getParameterTypes();
-            if (method.getName().equals("fromXContent")
-                    && Modifier.isStatic(method.getModifiers())
-                    && parameters.length == 1
-                    && parameters[0].isInstance(parser)) {
+            if (!method.getName().equals(methodName) || !Modifier.isStatic(method.getModifiers())) {
+                continue;
+            }
+            if (parameters.length == 1 && parameters[0].isInstance(parser)) {
                 return invoke(method, null, parser);
             }
+            if (parameters.length == 2 && parameters[0] == String.class && parameters[1].isInstance(parser)) {
+                return invoke(method, null, "snapshot", parser);
+            }
         }
-        throw new IOException("No compatible BlobStoreIndexShardSnapshot.fromXContent API was found.");
+        throw new IOException("No compatible " + resultClass.getSimpleName() + "." + methodName + " API was found.");
     }
 
     private static Class<?> namedXContentRegistryClass() throws IOException {

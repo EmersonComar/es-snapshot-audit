@@ -37,7 +37,7 @@ public final class ChecksumVerifier {
     public VerificationResult verify(BlobKey key, FileInfo fi, List<ByteSource> sources) {
         long expectedLength = fi.length();
         if (expectedLength < FOOTER_LENGTH) {
-            return VerificationResult.corrupt(key, expectedLength, -1, fi.checksum(), null, null, false, false,
+            return VerificationResult.corrupt(key, expectedLength, -1, fi.checksum(), null, null,
                     "Metadata length (" + expectedLength + ") is smaller than the 16-byte Lucene footer");
         }
 
@@ -81,7 +81,7 @@ public final class ChecksumVerifier {
         }
 
         if (position != expectedLength) {
-            return VerificationResult.corrupt(key, expectedLength, position, fi.checksum(), null, null, false, false,
+            return VerificationResult.corrupt(key, expectedLength, position, fi.checksum(), null, null,
                     "Read length (" + position + ") differs from metadata length (" + expectedLength + ")");
         }
 
@@ -114,7 +114,7 @@ public final class ChecksumVerifier {
                 fi.checksum());
         return VerificationResult.corrupt(key, expectedLength, position, fi.checksum(),
                 Long.toString(computedCrc, Character.MAX_RADIX), Long.toString(footerCrc, Character.MAX_RADIX),
-                magicValid, algoValid, detail);
+                detail);
     }
 
     private static int readIntBE(byte[] b, int off) {

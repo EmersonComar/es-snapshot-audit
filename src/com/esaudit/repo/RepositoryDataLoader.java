@@ -27,7 +27,7 @@ public final class RepositoryDataLoader {
 
     private static final Pattern GENERATION_PATTERN = Pattern.compile("^index-(\\d+)$");
 
-    public RepositoryData load(Path repoLocation) throws IOException {
+    public RepositoryData load(Path repoLocation) throws IOException, EsAuditException {
         Path indexFile = findLatestIndexFile(repoLocation);
         long generation = parseGeneration(indexFile);
         byte[] raw = Files.readAllBytes(indexFile);
@@ -62,7 +62,7 @@ public final class RepositoryDataLoader {
         return found;
     }
 
-    private Path findLatestIndexFile(Path repoLocation) throws IOException {
+    private Path findLatestIndexFile(Path repoLocation) throws IOException, EsAuditException {
         Path latest = null;
         long latestGeneration = -1;
         try (DirectoryStream<Path> stream = Files.newDirectoryStream(repoLocation, "index-*")) {
@@ -79,7 +79,8 @@ public final class RepositoryDataLoader {
             }
         }
         if (latest == null) {
-            throw new IOException("No index-N file was found in " + repoLocation);
+            throw new EsAuditException("--repo-path does not contain an Elasticsearch snapshot repository "
+                    + "(no index-N metadata file was found): " + repoLocation);
         }
         return latest;
     }

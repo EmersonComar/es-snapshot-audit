@@ -51,6 +51,27 @@ assert_config_error "output file through symbolic link" "symbolic link" \
 assert_config_error "state and output file refer to the same file" "same file" \
   --state "$TMP_DIR/output" --output-file "$TMP_DIR/output"
 
+assert_config_error "unknown option is rejected" "Unknown option: --ful" \
+  --state "$TMP_DIR/cache.state" --ful
+assert_config_error "value option without a value is rejected" "--output-file requires a value" \
+  --state "$TMP_DIR/cache.state" --output-file --quiet
+assert_config_error "flag given a value is rejected" "--full does not take a value" \
+  --state "$TMP_DIR/cache.state" --full=yes
+assert_config_error "repeated option is rejected" "--state was specified more than once" \
+  --state "$TMP_DIR/cache.state" --state "$TMP_DIR/other.state"
+assert_config_error "non-numeric --threads" "--threads must be an integer" \
+  --state "$TMP_DIR/cache.state" --threads abc
+assert_config_error "zero --threads" "--threads must be greater than or equal to 1" \
+  --state "$TMP_DIR/cache.state" --threads 0
+assert_config_error "empty --index entry" "without empty" \
+  --state "$TMP_DIR/cache.state" --index "a,,b"
+assert_config_error "directory without repository metadata" "does not contain an Elasticsearch snapshot repository" \
+  --state "$TMP_DIR/cache.state"
+if [ -e "$PWD/true" ] || [ -e "$TMP_DIR/true" ]; then
+  echo "FAILED: an option without a value created a file named 'true'" >&2
+  exit 1
+fi
+
 assert_container_path_error() {
   local name="$1"
   local output_dir="$2"

@@ -27,6 +27,7 @@ find "$SRC_DIR" -name '*.java' > "$OUT_DIR/.sources.txt"
 
 "$JAVAC_BIN" \
   -encoding UTF-8 \
+  -proc:none \
   -cp "$ES_HOME/lib/*" \
   -d "$OUT_DIR" \
   @"$OUT_DIR/.sources.txt"

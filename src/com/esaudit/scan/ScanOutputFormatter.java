@@ -3,6 +3,7 @@ package com.esaudit.scan;
 import com.esaudit.repo.BlobRecord;
 import com.esaudit.repo.BlobReference;
 import com.esaudit.repo.ManifestError;
+import com.esaudit.repo.SkippedShard;
 import com.esaudit.verify.VerificationResult;
 
 import java.time.Instant;
@@ -32,17 +33,22 @@ public final class ScanOutputFormatter {
         output.append("Corrupt: ").append(summary.corruptCount).append('\n');
         output.append("Missing: ").append(summary.missingCount).append('\n');
         output.append("Inconclusive: ").append(summary.errorCount).append('\n');
-        output.append("Unreadable snapshot manifests: ").append(summary.manifestErrors.size()).append('\n');
+        output.append("Unreadable snapshot metadata: ").append(summary.manifestErrors.size()).append('\n');
+        output.append("Shards skipped (failed during snapshot): ").append(summary.skippedShards.size()).append('\n');
 
         if (!summary.manifestErrors.isEmpty()) {
-            output.append("\nUnreadable snapshot manifests\n");
-            output.append("-----------------------------\n");
+            output.append("\nUnreadable snapshot metadata\n");
+            output.append("----------------------------\n");
             for (ManifestError manifestError : summary.manifestErrors) {
-                output.append("Manifest: ").append(manifestError.manifestPath)
-                        .append(" (index=").append(manifestError.indexName)
-                        .append(", shard=").append(manifestError.shard)
-                        .append(", snapshot=").append(manifestError.snapshotName)
-                        .append("): ").append(manifestError.reason).append('\n');
+                output.append(manifestError.describe()).append('\n');
+            }
+        }
+
+        if (!summary.skippedShards.isEmpty()) {
+            output.append("\nShards skipped (failed during snapshot)\n");
+            output.append("---------------------------------------\n");
+            for (SkippedShard skippedShard : summary.skippedShards) {
+                output.append(skippedShard.describe()).append('\n');
             }
         }
 

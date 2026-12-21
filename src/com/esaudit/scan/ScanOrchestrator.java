@@ -26,6 +26,8 @@ import java.util.concurrent.Executors;
 /**
  * Coordinates the {@code scan} command. Cache and output-file paths are validated at runtime so
  * they cannot resolve inside {@code --repo-path}; repository blobs and metadata remain read-only.
+ * Every {@code --index} name must exist in the repository, so a typo cannot produce an empty scan
+ * that reports success.
  */
 public final class ScanOrchestrator {
 
@@ -35,6 +37,9 @@ public final class ScanOrchestrator {
         validate(options);
 
         RepositoryData repositoryData = new RepositoryDataLoader().load(options.repoPath);
+        for (String indexName : options.indexFilter) {
+            RepositoryDataLoader.resolveIndexOrThrow(repositoryData, indexName);
+        }
         StateCache cache = StateCache.load(options.statePath, options.repoPath);
         BlobCatalog.BuildResult catalog = new BlobCatalog().build(
                 options.repoPath,
@@ -56,7 +61,8 @@ public final class ScanOrchestrator {
 
         if (options.quiet == false) {
             System.out.println("Catalog: " + catalog.blobsByKey.size() + " unique blob(s), "
-                    + catalog.manifestErrors.size() + " unreadable manifest(s), "
+                    + catalog.manifestErrors.size() + " unreadable metadata file(s), "
+                    + catalog.skippedShards.size() + " shard(s) skipped (failed during snapshot), "
                     + skipped.size() + " confirmed from cache, " + toVerify.size() + " to verify.");
         }
 

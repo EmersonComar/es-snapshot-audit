@@ -10,6 +10,10 @@ VERSIONS=(
   7.6.2 7.7.1 7.8.1 7.9.3 7.10.2 7.11.2
   7.12.1 7.13.4 7.14.2 7.15.2 7.16.3 7.17.29
 )
+# ES_TEST_VERSIONS="7.17.29 7.10.2" restricts the run to a space-separated subset.
+if [ -n "${ES_TEST_VERSIONS:-}" ]; then
+  read -r -a VERSIONS <<<"$ES_TEST_VERSIONS"
+fi
 
 cleanup() {
   if [ -n "$RUNNING_CONTAINER" ]; then
@@ -39,6 +43,7 @@ audit_repo() {
   local image="$1"
   local repo="$2"
   local state="$3"
+  shift 3
   docker run --rm \
     --workdir /workspace \
     -v "$PROJECT_DIR/out:/workspace/out:ro" \
@@ -47,7 +52,7 @@ audit_repo() {
     "$image" \
     -cp '/workspace/out:/usr/share/elasticsearch/lib/*' \
     com.esaudit.Main scan \
-    --repo-path /audit-repo --state "$state" --full --quiet
+    --repo-path /audit-repo --state "$state" --full --quiet "$@"
 }
 
 for version in "${VERSIONS[@]}"; do
@@ -79,7 +84,7 @@ for version in "${VERSIONS[@]}"; do
     "$image" >/dev/null
 
   ready=false
-  for attempt in $(seq 1 60); do
+  for _ in $(seq 1 60); do
     if curl -fsS "http://127.0.0.1:$PORT/" >/dev/null 2>&1; then
       ready=true
       break
@@ -98,15 +103,53 @@ for version in "${VERSIONS[@]}"; do
   curl -fsS -X PUT "http://127.0.0.1:$PORT/audit_test/_doc/1?refresh=true" \
     -H 'Content-Type: application/json' \
     -d '{"message":"snapshot audit fixture"}' >/dev/null
-  curl -fsS -X PUT "http://127.0.0.1:$PORT/_snapshot/audit_repo/snap-1?wait_for_completion=true" \
+  # audit_partial has two primaries; shard 0's Lucene directory is made unreadable so that its
+  # snapshot fails. The resulting PARTIAL snapshot must not be reported as corruption.
+  curl -fsS -X PUT "http://127.0.0.1:$PORT/audit_partial" \
     -H 'Content-Type: application/json' \
-    -d '{"indices":"audit_test","include_global_state":false}' >/dev/null
+    -d '{"settings":{"number_of_shards":2,"number_of_replicas":0}}' >/dev/null
+  for doc in 1 2 3 4 5 6 7 8; do
+    curl -fsS -X PUT "http://127.0.0.1:$PORT/audit_partial/_doc/$doc" \
+      -H 'Content-Type: application/json' \
+      -d '{"message":"partial snapshot fixture"}' >/dev/null
+  done
+  curl -fsS -X POST "http://127.0.0.1:$PORT/audit_partial/_refresh" >/dev/null
+  index_uuid="$(curl -fsS "http://127.0.0.1:$PORT/_cat/indices/audit_partial?h=uuid" | tr -d '[:space:]')"
+  docker exec -u root "$container" chmod 000 \
+    "/usr/share/elasticsearch/data/nodes/0/indices/$index_uuid/0/index"
+  snapshot_response="$(curl -fsS -X PUT \
+    "http://127.0.0.1:$PORT/_snapshot/audit_repo/snap-1?wait_for_completion=true" \
+    -H 'Content-Type: application/json' \
+    -d '{"indices":"audit_test,audit_partial","include_global_state":false,"partial":true}')"
+  if ! python3 - "$snapshot_response" <<'PY'
+import json
+import sys
+
+snapshot = json.loads(sys.argv[1])["snapshot"]
+failures = sorted((failure["index"], failure["shard_id"]) for failure in snapshot.get("failures", []))
+if snapshot["state"] != "PARTIAL" or failures != [("audit_partial", 0)]:
+    raise SystemExit(f"unexpected fixture snapshot: state={snapshot['state']} failures={failures}")
+PY
+  then
+    echo "ERROR: the fixture snapshot for $version is not PARTIAL with audit_partial shard 0 failed." >&2
+    exit 1
+  fi
   docker stop "$container" >/dev/null
   docker rm "$container" >/dev/null
   RUNNING_CONTAINER=""
 
-  echo "=== Elasticsearch $version: audit a valid snapshot ==="
+  echo "=== Elasticsearch $version: audit a valid (partial) snapshot ==="
   audit_repo "$image" "$repo" "/tmp/esaudit-state-$version"
+
+  echo "=== Elasticsearch $version: reject an unknown --index name ==="
+  set +e
+  audit_repo "$image" "$repo" "/tmp/esaudit-state-index-$version" --index missing_index >/dev/null 2>&1
+  status=$?
+  set -e
+  if [ "$status" -ne 1 ]; then
+    echo "ERROR: expected exit code 1 for an unknown --index name; received $status." >&2
+    exit 1
+  fi
 
   echo "=== Elasticsearch $version: container runner preserves repository hard links ==="
   output_blob="$(find "$repo/indices" -type f -name '__*' -print -quit)"

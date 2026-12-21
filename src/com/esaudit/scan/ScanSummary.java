@@ -3,6 +3,7 @@ package com.esaudit.scan;
 import com.esaudit.repo.BlobCatalog;
 import com.esaudit.repo.BlobRecord;
 import com.esaudit.repo.ManifestError;
+import com.esaudit.repo.SkippedShard;
 import com.esaudit.verify.VerificationResult;
 
 import java.util.ArrayList;
@@ -21,6 +22,8 @@ public final class ScanSummary {
     public int errorCount;
     public final List<VerificationResult> problems = new ArrayList<>();
     public final List<ManifestError> manifestErrors = new ArrayList<>();
+    /** Shards that failed during their snapshot and therefore have nothing to verify. */
+    public final List<SkippedShard> skippedShards = new ArrayList<>();
     public Map<String, BlobRecord> catalog;
 
     public static ScanSummary build(BlobCatalog.BuildResult built, List<BlobRecord> skipped,
@@ -28,6 +31,7 @@ public final class ScanSummary {
         ScanSummary s = new ScanSummary();
         s.catalog = built.blobsByKey;
         s.manifestErrors.addAll(built.manifestErrors);
+        s.skippedShards.addAll(built.skippedShards);
         s.totalUniqueBlobs = built.blobsByKey.size();
         s.skippedViaCache = skipped.size();
         s.verifiedThisRun = results.size();
@@ -55,7 +59,7 @@ public final class ScanSummary {
         return s;
     }
 
-    /** Returns whether the scan found confirmed corruption, missing data, or unreadable manifests. */
+    /** Returns whether the scan found confirmed corruption, missing data, or unreadable metadata. */
     public boolean hasBlockingFindings() {
         return corruptCount > 0 || missingCount > 0 || !manifestErrors.isEmpty();
     }
